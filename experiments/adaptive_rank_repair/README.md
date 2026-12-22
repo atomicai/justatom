@@ -68,6 +68,12 @@ the keys. Repeated content under different chunk IDs must share a key. An
 unknown pair, duplicate key, missing positive or query with no eligible rival
 is an error. The caller is responsible for split provenance and vector alignment.
 
+The example keys exact strings, so case or whitespace variants can become false
+rivals. To match experiments that normalize text, group queries and documents
+separately by `' '.join(text.split()).casefold()`. For each known positive pair,
+exclude every raw content key in the document group for every raw query key in
+the query group. Keep the original processor keys for batch lookup.
+
 ## What changes after warmup
 
 Once AnchorBank selects anchors, the frozen base query chooses its highest-scoring
@@ -83,6 +89,11 @@ learnable temperature. The detached multiplier is
 `min(0.25, 0.30 * ||g|| / (||h|| + 1e-12))`. The usual AnchorBank projection
 acts on the combined gradient before accumulation. This bounds the correction
 relative to the raw microbatch gradient, not the AdamW step.
+
+The standard projection skips constraints with `||∇KL||² ≤ eps`, so tiny
+conflicts can remain. For the same fixed KL gradient, the repaired and original
+updates still differ by at most `0.30 * ||g||` before accumulation: both use
+the same non-expansive half-space projection or both skip it.
 
 For N unique contents of dimension D and batch size B, exact search stores
 O(N·D) frozen values on the device and O(B·N) temporary scores. The rival pool
