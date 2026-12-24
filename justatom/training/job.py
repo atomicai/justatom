@@ -180,8 +180,9 @@ def write_collection_metadata_from_config(run_dir: Path, config: TrainConfig) ->
     write_collection_metadata(save_dir=run_dir, metadata=metadata)
 
 
-def build_training_loader(config: TrainConfig):
-    rows = prepare_training_data_from_config(config)
+def build_training_loader(config: TrainConfig, *, training_pairs: list[dict[str, Any]] | None = None):
+    """Reuse an explicit training snapshot when a module also needs the same positive pairs."""
+    rows = prepare_training_data_from_config(config) if training_pairs is None else training_pairs
     tokenizer_kwargs = {} if config.model.revision is None else {"revision": config.model.revision}
     tokenizer = ITokenizer.from_pretrained(config.model.name_or_path, **tokenizer_kwargs)
     processor = TrainWithContrastiveProcessor(
@@ -362,12 +363,15 @@ class TrainingJob:
                 telemetry=replace(config.telemetry, metrics_path=str(paths.root / "batch_metrics.csv")),
             )
         L.seed_everything(config.experiment.seed, workers=True)
-        write_run_manifest(paths.root, RunManifest.capture(config))
+        manifest = RunManifest.capture(config)
+        write_run_manifest(paths.root, manifest)
         write_collection_metadata_from_config(paths.root, config)
 
         loader, processor = self.loader_factory(config)
         encoder = self.encoder_factory(config, processor)
         module = self.module_factory(encoder, config)
+        if isinstance(module, ContrastiveTrainingModule) and (metadata := module.experiment_metadata()):
+            write_run_manifest(paths.root, replace(manifest, experiment={**manifest.experiment, **metadata}))
         trainer = self.trainer_factory(config)
         trainer.fit(module, train_dataloaders=loader)
 
