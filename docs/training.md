@@ -346,6 +346,55 @@ Gradient checkpointing is non-reentrant when enabled through the training runtim
 AnchorBank's deterministic eval-mode student view retains its graph, so measure
 its memory separately; gradient checkpointing does not eliminate that overhead.
 
+## AdaptiveAnchorBank (opt-in)
+
+Use this experimental variant of Geometry AnchorBank with the Python
+`TrainingJob` API. It keeps the standard InfoNCE denominator and the one-sided
+geometry projection. The standard training path is unchanged.
+
+Start with an `atomic` ablation configuration with LoRA enabled, bias set to
+`none`, coupled InfoNCE, gradient projection and AnchorBank enabled. Disable
+the negative memory bank, margins and auxiliary losses. Set `model.dtype` to
+`float32`, `runtime.precision` to `32-true` and `runtime.devices` to `1`.
+
+Prepare the positive training pairs once so the loader and the rival pool
+share an ordered snapshot. Keep validation and test documents out of this pool.
+
+```python
+from functools import partial
+
+from justatom.training.adaptive_anchor_bank import AdaptiveAnchorBank, RankSettings
+from justatom.training.data import prepare_training_data_from_config
+from justatom.training.job import TrainingJob, build_training_loader
+
+rows = prepare_training_data_from_config(config)
+job = TrainingJob(
+    config,
+    loader_factory=partial(build_training_loader, training_pairs=rows),
+    module_factory=partial(AdaptiveAnchorBank.build, training_pairs=rows, settings=RankSettings()),
+)
+result = job.run()
+```
+
+After warm-up, the frozen base model indexes the unique training texts on CPU.
+It selects eight candidates per query by default, excluding known positives
+and aliases after whitespace and case normalization. Each query needs at least
+that many eligible texts. The current model scores these candidates and
+re-encodes the highest-scoring rival with gradients. This costs additional
+forward and backward passes. The correction only contributes when the rival
+outranks the positive. Its default cap is 5% of the microbatch InfoNCE gradient
+norm before projection. Track `repair/active_rows`, `loss/repair` and
+`repair/scale` alongside the original `loss/main`.
+
+The run manifest records the settings and an ordered pool fingerprint under
+`experiment.adaptive_anchor_bank`. To restore a research checkpoint, call
+`AdaptiveAnchorBank.load_research_checkpoint(path, encoder=encoder, training_pairs=rows)`
+with a compatible LoRA encoder and the same ordered training pairs. The
+adaptive checkpoint (schema 4) preserves the settings and FIFO bank. It omits
+the training texts and rebuilds the frozen index on demand. The loader
+returns the module and optimizer states. Restoring the trainer step, data
+position and RNG for an exact continuation remains the caller's responsibility.
+
 ## Artifacts
 
 Every successful training run writes:

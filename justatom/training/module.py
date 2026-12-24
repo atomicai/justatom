@@ -503,6 +503,13 @@ class ContrastiveTrainingModule(L.LightningModule):
         self._lora_model().save_pretrained(str(destination), safe_serialization=True)
         return destination
 
+    def experiment_metadata(self) -> dict[str, Any]:
+        """Additional run metadata for modules supplied via TrainingJob.module_factory."""
+        return {}
+
+    def _research_checkpoint_fields(self) -> dict[str, Any]:
+        return {"schema_version": 3}
+
     def save_research_checkpoint(self, destination: Path) -> Path | None:
         if not self.config.artifacts.save_research_checkpoint:
             return None
@@ -514,7 +521,7 @@ class ContrastiveTrainingModule(L.LightningModule):
             optimizers = []
         torch.save(
             {
-                "schema_version": 3,
+                **self._research_checkpoint_fields(),
                 "resolved_config": train_config_to_dict(self.config),
                 "state_dict": self.state_dict(),
                 "optimizer_states": [optimizer.state_dict() for optimizer in optimizers],
@@ -536,6 +543,8 @@ class ContrastiveTrainingModule(L.LightningModule):
     ) -> tuple[ContrastiveTrainingModule, list[dict[str, object]]]:
         payload = torch.load(path, map_location=map_location)
         schema_version = payload.get("schema_version")
+        if schema_version == 4 and "adaptive_anchor_bank" in payload:
+            raise ValueError("Use AdaptiveAnchorBank.load_research_checkpoint with the original training_pairs")
         if schema_version not in {1, 2, 3}:
             raise ValueError(f"Unsupported research checkpoint schema: {payload.get('schema_version')!r}")
         resolved_config = dict(payload["resolved_config"])

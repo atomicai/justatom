@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 
 import pytest
 import pytorch_lightning as L
 import torch
-from experiments.adaptive_anchorbank import AdaptiveAnchorBank, RankSettings, gradient_budget
+import yaml
 from torch.utils.data import DataLoader
 
 from justatom.processing.prime import TrainWithContrastiveProcessor
+from justatom.training.adaptive_anchor_bank import AdaptiveAnchorBank, RankSettings, gradient_budget
 from justatom.training.config import parse_train_config
-from justatom.training.job import TrainingJob
+from justatom.training.job import TrainingJob, build_training_loader
+from justatom.training.module import ContrastiveTrainingModule
 
 key = TrainWithContrastiveProcessor._stable_key_id
 
@@ -221,3 +224,70 @@ def test_lightning_step_updates_live_winner_but_not_unselected_documents(tmp_pat
     assert after[9, 1] > before[9, 1]
     torch.testing.assert_close(after[:9], before[:9])
     torch.testing.assert_close(after[10], before[10])
+
+
+def test_adaptive_checkpoint_preserves_correction_and_rejects_pool_changes(tmp_path):
+    module = build(settings=RankSettings(shortlist_size=4, max_norm_ratio=0.012))
+    module.compute_training_step(batch(2), step=0)
+    module.compute_training_step(batch(0), step=1)
+    with torch.no_grad():
+        module.encoder.documents[2, 0] = 0.9
+    path = module.save_research_checkpoint(tmp_path / "adaptive.pt")
+    saved = torch.load(path, weights_only=True)
+    assert saved["schema_version"] == 4
+    assert "Candidate 3" not in repr(saved)
+    with pytest.raises(ValueError, match="AdaptiveAnchorBank"):
+        ContrastiveTrainingModule.load_research_checkpoint(path, encoder=Encoder())
+    with pytest.raises(ValueError, match="training_pairs"):
+        AdaptiveAnchorBank.load_research_checkpoint(path, encoder=Encoder())
+    with pytest.raises(ValueError, match="pool"):
+        AdaptiveAnchorBank.load_research_checkpoint(path, encoder=Encoder(), training_pairs=pairs()[::-1])
+
+    restored, states = AdaptiveAnchorBank.load_research_checkpoint(path, encoder=Encoder(), training_pairs=pairs())
+    assert states == []
+    assert restored.settings == module.settings
+    assert restored.config == module.config
+    assert restored._frozen is None
+    torch.testing.assert_close(restored.encoder.documents, module.encoder.documents)
+    for name in module._bank_fields:
+        torch.testing.assert_close(getattr(restored.anchor_bank, name), getattr(module.anchor_bank, name))
+    restored._lora_model = lambda: restored.encoder
+    expected = module.compute_training_step(batch(0), step=2)
+    actual = restored.compute_training_step(batch(0), step=2)
+    assert actual.metrics["repair/active_rows"] > 0
+    torch.testing.assert_close(actual.primary_loss, expected.primary_loss)
+    torch.testing.assert_close(actual.anchor_loss, expected.anchor_loss)
+
+
+def test_job_records_adaptive_settings_and_uses_same_pool(tmp_path, monkeypatch):
+    cfg = build().config
+    cfg = replace(cfg, artifacts=replace(cfg.artifacts, save_dir=str(tmp_path), save_research_checkpoint=False))
+    rows = pairs()
+    settings = RankSettings(shortlist_size=3)
+    monkeypatch.setattr("justatom.training.job.ITokenizer.from_pretrained", lambda *args, **kwargs: tokenize)
+    monkeypatch.setattr("justatom.training.job.igniset", lambda data, **kw: (data, []))
+    monkeypatch.setattr("justatom.training.job.NamedDataLoader", lambda **kw: kw["dataset"])
+    monkeypatch.setattr(AdaptiveAnchorBank, "save_deployable_encoder", lambda self, path: path)
+    monkeypatch.setattr(AdaptiveAnchorBank, "save_lora_adapter", lambda self, path: path)
+
+    class Trainer:
+        def fit(self, module, train_dataloaders):
+            assert train_dataloaders is rows
+            manifest = yaml.safe_load((tmp_path / "run_manifest.yaml").read_text())
+            meta = manifest["experiment"]["adaptive_anchor_bank"]
+            assert meta["settings"]["shortlist_size"] == 3
+            assert meta["pool_sha256"] == module.pool.fingerprint
+
+    job = TrainingJob(
+        cfg,
+        loader_factory=partial(build_training_loader, training_pairs=rows),
+        encoder_factory=lambda *_: Encoder(),
+        module_factory=partial(AdaptiveAnchorBank.build, training_pairs=rows, settings=settings),
+        trainer_factory=lambda _: Trainer(),
+    )
+    assert job.run().research_checkpoint is None
+
+
+def test_explicit_training_pool_required():
+    with pytest.raises(ValueError, match="training_pairs"):
+        AdaptiveAnchorBank.build(Encoder(), build().config)

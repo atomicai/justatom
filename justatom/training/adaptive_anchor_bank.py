@@ -7,18 +7,21 @@ Use single-device FP32, coupled InfoNCE and a LoRA AnchorBank configuration.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
-from typing import Any
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
 from justatom.processing.prime import TrainWithContrastiveProcessor
-from justatom.training.config import MarginMode, TrainConfig
+from justatom.training.config import MarginMode, TrainConfig, parse_train_config
 from justatom.training.module import ContrastiveTrainingModule
 from justatom.training.objective import ObjectiveInputs, ObjectiveOutput
 
@@ -39,7 +42,12 @@ class RankSettings:
                 raise ValueError(f"{name} must be a positive integer")
         for name in ("temperature", "eps", "max_norm_ratio", "max_scale"):
             value = getattr(self, name)
-            if not math.isfinite(value) or value < 0 or (value == 0 and name in ("temperature", "eps")):
+            if (
+                type(value) not in (int, float)
+                or not math.isfinite(value)
+                or value < 0
+                or (value == 0 and name in ("temperature", "eps"))
+            ):
                 raise ValueError(f"invalid {name}: {value}")
 
 
@@ -79,6 +87,7 @@ class _TrainingPool:
         groups: dict[str, int] = {}
         queries: dict[int, str] = {}
         positives: dict[str, set[int]] = defaultdict(set)
+        fingerprint = hashlib.sha256()
         for row in pairs:
             raw = row[processor.pos_queries_field]
             query = row[processor.queries_field]
@@ -92,9 +101,12 @@ class _TrainingPool:
             if queries.setdefault(key(query), alias) != alias:
                 raise ValueError("conflicting training query key")
             positives[alias].add(group)
+            # Ordered, length-delimited records. Pool order can affect top-k ties.
+            fingerprint.update(json.dumps([query, doc, raw], ensure_ascii=False).encode("utf-8") + b"\n")
 
         if not queries or any(len(groups) - len(ids) < size for ids in positives.values()):
             raise ValueError("too few eligible training documents after excluding positives")
+        self.fingerprint = fingerprint.hexdigest()
         self.excluded = {q: positives[alias] for q, alias in queries.items()}
 
     def exclusions(self, batch: dict[str, Tensor], size: int) -> list[set[int]]:
@@ -115,15 +127,25 @@ class _TrainingPool:
 
 
 class AdaptiveAnchorBank(ContrastiveTrainingModule):
+    """Geometry AnchorBank with bounded, live-reranked train-only rivals."""
+
+    settings: RankSettings
+    pool: _TrainingPool
+    _frozen: Tensor | None
+    _shortlist: Tensor | None
+    _bank_fields = ("queries", "documents", "doc_key_ids", "content_key_ids", "query_key_ids")
+
     @classmethod
     def build(
         cls,
         encoder: nn.Module,
         config: TrainConfig,
         *,
-        training_pairs: Iterable[Mapping[str, Any]],
+        training_pairs: Iterable[Mapping[str, Any]] | None = None,
         settings: RankSettings | None = None,
     ) -> AdaptiveAnchorBank:
+        if not config.model.lora.enabled or not config.gradient_projection.enabled:
+            raise ValueError("AdaptiveAnchorBank requires LoRA and gradient projection")
         if not config.anchor_bank.enabled or config.memory_bank.enabled or config.memory_bank.margin.mode is not MarginMode.OFF:
             raise ValueError("enable AnchorBank without a negative memory bank or margins")
         objective = config.objective
@@ -135,12 +157,50 @@ class AdaptiveAnchorBank(ContrastiveTrainingModule):
             raise ValueError("AdaptiveAnchorBank requires single-device FP32 training")
         if any(p.dtype != torch.float32 for p in encoder.parameters()):
             raise ValueError("expected an FP32 encoder")
-        module = super().build(encoder, config)
+        if training_pairs is None:
+            raise ValueError("Supply the same training_pairs used by the training loader")
+        module = cast(AdaptiveAnchorBank, super().build(encoder, config))
         module.settings = settings or RankSettings()
         module.pool = _TrainingPool(training_pairs, encoder.processor, module.settings.shortlist_size)
         module._frozen = None
         module._shortlist = None
         return module
+
+    def experiment_metadata(self) -> dict[str, Any]:
+        return {"adaptive_anchor_bank": {"settings": asdict(self.settings), "pool_sha256": self.pool.fingerprint}}
+
+    def _research_checkpoint_fields(self) -> dict[str, Any]:
+        # A v3 loader would silently drop the correction and build a plain Geometry bank.
+        bank = {name: getattr(self.anchor_bank, name) for name in self._bank_fields}
+        return {"schema_version": 4, **self.experiment_metadata(), "anchor_fifo": bank}
+
+    @classmethod
+    def load_research_checkpoint(
+        cls,
+        path: Path,
+        *,
+        encoder: nn.Module,
+        map_location: str | torch.device = "cpu",
+        training_pairs: Iterable[Mapping[str, Any]] | None = None,
+    ) -> tuple[AdaptiveAnchorBank, list[dict[str, object]]]:
+        payload = torch.load(path, map_location=map_location, weights_only=True)
+        if payload.get("schema_version") != 4 or "adaptive_anchor_bank" not in payload:
+            raise ValueError("Expected an AdaptiveAnchorBank research checkpoint")
+        if training_pairs is None:
+            raise ValueError("Supply the original ordered training_pairs to restore AdaptiveAnchorBank")
+        metadata = payload["adaptive_anchor_bank"]
+        module = cls.build(
+            encoder,
+            parse_train_config(payload["resolved_config"]),
+            training_pairs=training_pairs,
+            settings=RankSettings(**metadata["settings"]),
+        )
+        if module.pool.fingerprint != metadata["pool_sha256"]:
+            raise ValueError("training_pairs differ from the checkpoint's training pool")
+        module.load_state_dict(payload["state_dict"], strict=True)
+        for name in cls._bank_fields:
+            setattr(module.anchor_bank, name, payload["anchor_fifo"][name])
+        return module, list(payload["optimizer_states"])
 
     def on_train_start(self) -> None:
         if self.trainer.world_size != 1 or self.trainer.precision != "32-true":
@@ -169,6 +229,7 @@ class AdaptiveAnchorBank(ContrastiveTrainingModule):
             if not torch.allclose(vectors.norm(dim=1), torch.ones(len(vectors)), atol=3e-5):
                 raise ValueError("invalid frozen training vectors")
             self._frozen = vectors
+        assert self._frozen is not None
         scores = F.normalize(reference, dim=-1).cpu() @ self._frozen.T
         for row, indices in zip(scores, excluded, strict=True):
             row[list(indices)] = -torch.inf
