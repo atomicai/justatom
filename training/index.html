@@ -417,6 +417,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#adaptiveanchorbank-opt-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      AdaptiveAnchorBank (opt-in)
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#artifacts" class="md-nav__link">
     <span class="md-ellipsis">
       Artifacts
@@ -801,6 +810,15 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#adaptiveanchorbank-opt-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      AdaptiveAnchorBank (opt-in)
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#artifacts" class="md-nav__link">
     <span class="md-ellipsis">
       Artifacts
@@ -1125,6 +1143,47 @@ from <code>runtime.precision</code>, which controls Lightning's numerical execut
 Gradient checkpointing is non-reentrant when enabled through the training runtime.
 AnchorBank's deterministic eval-mode student view retains its graph, so measure
 its memory separately; gradient checkpointing does not eliminate that overhead.</p>
+<h2 id="adaptiveanchorbank-opt-in">AdaptiveAnchorBank (opt-in)<a class="headerlink" href="#adaptiveanchorbank-opt-in" title="Permanent link">&para;</a></h2>
+<p>Use this experimental variant of Geometry AnchorBank with the Python
+<code>TrainingJob</code> API. It keeps the standard InfoNCE denominator and the one-sided
+geometry projection. The standard training path is unchanged.</p>
+<p>Start with an <code>atomic</code> ablation configuration with LoRA enabled, bias set to
+<code>none</code>, coupled InfoNCE, gradient projection and AnchorBank enabled. Disable
+the negative memory bank, margins and auxiliary losses. Set <code>model.dtype</code> to
+<code>float32</code>, <code>runtime.precision</code> to <code>32-true</code> and <code>runtime.devices</code> to <code>1</code>.</p>
+<p>Prepare the positive training pairs once so the loader and the rival pool
+share an ordered snapshot. Keep validation and test documents out of this pool.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">functools</span><span class="w"> </span><span class="kn">import</span> <span class="n">partial</span>
+<a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a>
+<a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">justatom.training.adaptive_anchor_bank</span><span class="w"> </span><span class="kn">import</span> <span class="n">AdaptiveAnchorBank</span><span class="p">,</span> <span class="n">RankSettings</span>
+<a id="__codelineno-15-4" name="__codelineno-15-4" href="#__codelineno-15-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">justatom.training.data</span><span class="w"> </span><span class="kn">import</span> <span class="n">prepare_training_data_from_config</span>
+<a id="__codelineno-15-5" name="__codelineno-15-5" href="#__codelineno-15-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">justatom.training.job</span><span class="w"> </span><span class="kn">import</span> <span class="n">TrainingJob</span><span class="p">,</span> <span class="n">build_training_loader</span>
+<a id="__codelineno-15-6" name="__codelineno-15-6" href="#__codelineno-15-6"></a>
+<a id="__codelineno-15-7" name="__codelineno-15-7" href="#__codelineno-15-7"></a><span class="n">rows</span> <span class="o">=</span> <span class="n">prepare_training_data_from_config</span><span class="p">(</span><span class="n">config</span><span class="p">)</span>
+<a id="__codelineno-15-8" name="__codelineno-15-8" href="#__codelineno-15-8"></a><span class="n">job</span> <span class="o">=</span> <span class="n">TrainingJob</span><span class="p">(</span>
+<a id="__codelineno-15-9" name="__codelineno-15-9" href="#__codelineno-15-9"></a>    <span class="n">config</span><span class="p">,</span>
+<a id="__codelineno-15-10" name="__codelineno-15-10" href="#__codelineno-15-10"></a>    <span class="n">loader_factory</span><span class="o">=</span><span class="n">partial</span><span class="p">(</span><span class="n">build_training_loader</span><span class="p">,</span> <span class="n">training_pairs</span><span class="o">=</span><span class="n">rows</span><span class="p">),</span>
+<a id="__codelineno-15-11" name="__codelineno-15-11" href="#__codelineno-15-11"></a>    <span class="n">module_factory</span><span class="o">=</span><span class="n">partial</span><span class="p">(</span><span class="n">AdaptiveAnchorBank</span><span class="o">.</span><span class="n">build</span><span class="p">,</span> <span class="n">training_pairs</span><span class="o">=</span><span class="n">rows</span><span class="p">,</span> <span class="n">settings</span><span class="o">=</span><span class="n">RankSettings</span><span class="p">()),</span>
+<a id="__codelineno-15-12" name="__codelineno-15-12" href="#__codelineno-15-12"></a><span class="p">)</span>
+<a id="__codelineno-15-13" name="__codelineno-15-13" href="#__codelineno-15-13"></a><span class="n">result</span> <span class="o">=</span> <span class="n">job</span><span class="o">.</span><span class="n">run</span><span class="p">()</span>
+</code></pre></div>
+<p>After warm-up, the frozen base model indexes the unique training texts on CPU.
+It selects eight candidates per query by default, excluding known positives
+and aliases after whitespace and case normalization. Each query needs at least
+that many eligible texts. The current model scores these candidates and
+re-encodes the highest-scoring rival with gradients. This costs additional
+forward and backward passes. The correction only contributes when the rival
+outranks the positive. Its default cap is 5% of the microbatch InfoNCE gradient
+norm before projection. Track <code>repair/active_rows</code>, <code>loss/repair</code> and
+<code>repair/scale</code> alongside the original <code>loss/main</code>.</p>
+<p>The run manifest records the settings and an ordered pool fingerprint under
+<code>experiment.adaptive_anchor_bank</code>. To restore a research checkpoint, call
+<code>AdaptiveAnchorBank.load_research_checkpoint(path, encoder=encoder, training_pairs=rows)</code>
+with a compatible LoRA encoder and the same ordered training pairs. The
+adaptive checkpoint (schema 4) preserves the settings and FIFO bank. It omits
+the training texts and rebuilds the frozen index on demand. The loader
+returns the module and optimizer states. Restoring the trainer step, data
+position and RNG for an exact continuation remains the caller's responsibility.</p>
 <h2 id="artifacts">Artifacts<a class="headerlink" href="#artifacts" title="Permanent link">&para;</a></h2>
 <p>Every successful training run writes:</p>
 <ul>
